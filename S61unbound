@@ -1,18 +1,68 @@
 #!/bin/sh
-VER="1.01"
+VER="1.03"
 
 # v1.01 08-May-2020 Martineau Allow dnsmasq bypass; (Stop dnsmasq to release '127.0.0.1@53')
+# v1.03-local 24-Dec-2026 Defer the post-mount NTP wait without editing JFFS hooks.
+pendingFile=/var/run/S61unbound.ntp
+pendingId=
+
+pending_start()
+{
+        [ -s "$pendingFile" ] && IFS= read -r ownerId < "$pendingFile" &&
+                [ "$ownerId" = "$pendingId" ]
+}
+
+# A stop or a newer request supersedes a pending boot start. Do not hold
+# the lock while sleeping. The worker rechecks ownership under the lock.
+case "$1" in
+        start|restart|stop|kill)
+                exec 9>>"$pendingFile.lock"
+                flock -x 9 || exit 1
+                if [ "$1:$2" = "start:/jffs/scripts/post-mount" ] &&
+                   [ "$(nvram get ntp_ready)" != "1" ]; then
+                        printf '%s\n' "$$" > "$pendingFile" || exit 1
+                        /bin/sh "$0" wait-ntp "$2" "$$" 9>&- \
+                                </dev/null >/dev/null 2>&1 &
+                        exit 0
+                fi
+                rm -f "$pendingFile"
+                exec 9>&-
+                ;;
+        wait-ntp)
+                [ -n "$3" ] || exit 1
+                pendingId="$3"
+                pending_start || exit 0
+                set -- start "$2"
+                ;;
+esac
+
 if [ "$1" = "start" ] || [ "$1" = "restart" ]; then
         # Wait for NTP before starting
         ntptimer=0
-        while [ "$(nvram get ntp_ready)" = "0" ] && [ "$ntptimer" -lt "300" ]; do
+        while [ "$(nvram get ntp_ready)" != "1" ] && [ "$ntptimer" -lt 300 ]; do
+                [ -z "$pendingId" ] || pending_start || exit 0
                 ntptimer=$((ntptimer+1))
-                [ "$ntptimer" -eq "1" ] && logger -st "S61unbound" "Waiting for NTP to sync before starting Unbound..."
+                [ "$ntptimer" -eq 1 ] && logger -st S61unbound \
+                        "Waiting for NTP to sync before starting Unbound..."
                 sleep 1
         done
 
-        if [ "$ntptimer" -ge "300" ]; then
-                logger -st "S61unbound" "NTP failed to sync after 5 minutes - please check immediately!"
+        if [ -n "$pendingId" ]; then
+                exec 9>>"$pendingFile.lock"
+                flock -x 9 || exit 1
+                pending_start || exit 0
+                rm -f "$pendingFile"
+                pidof unbound >/dev/null 2>&1 && exit 0
+                if [ ! -x /opt/etc/init.d/S61unbound ] ||
+                   [ ! -r /opt/etc/init.d/rc.func ] ||
+                   [ ! -s /opt/var/lib/unbound/unbound.conf ]; then
+                        logger -t S61unbound "Deferred start cancelled, check /opt"
+                        exit 1
+                fi
+        fi
+
+        if [ "$(nvram get ntp_ready)" != "1" ]; then
+                logger -st S61unbound "NTP failed to sync, skipping Unbound startup"
                 exit 1
         fi
 		
@@ -36,4 +86,5 @@ POSTCMD="service restart_dnsmasq"
 DESC=$PROCS
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-. /opt/etc/init.d/rc.func
+# Keep the worker's lock out of Unbound and dnsmasq.
+. /opt/etc/init.d/rc.func 9>&-
