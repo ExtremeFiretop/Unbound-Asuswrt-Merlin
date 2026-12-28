@@ -1,5 +1,5 @@
 #!/bin/sh
-VER="1.03-local"
+VER="1.03"
 
 # v1.01 08-May-2020 Martineau Allow dnsmasq bypass; (Stop dnsmasq to release '127.0.0.1@53')
 # v1.03-local 24-Dec-2026 Defer the post-mount NTP wait without editing JFFS hooks.
